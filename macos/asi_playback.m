@@ -391,3 +391,186 @@ BOOL Dtu245PlayAsi(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revisi
            (intmax_t)(info.st_size / NullPacketSize), bitrate, (intmax_t)(padding / NullPacketSize));
     return YES;
 }
+
+// Fill one USB-write block from the source callback; null-pad the remainder
+// after EOF and verify every 188-byte sync byte in the finished block.
+static NSError *FillBlock(NSMutableData *transfer, Dtu245AsiPacketSource source, void *user,
+                          off_t blockStart, off_t *delivered, BOOL *eof,
+                          BOOL (^shouldStop)(void))
+{
+    uint8_t *bytes = transfer.mutableBytes;
+    size_t filled = 0;
+    while (filled < UsbWriteSize) {
+        if (StopRequested(shouldStop)) {
+            return PlaybackError(@"Playback interrupted", nil);
+        }
+        int count = source(bytes + filled, UsbWriteSize - filled, user);
+        if (count < 0) {
+            return PlaybackError(@"The transport source failed", nil);
+        }
+        if (count == 0) {
+            *eof = YES;
+            break;
+        }
+        filled += (size_t)count;
+        *delivered += (off_t)count;
+    }
+    const uint8_t nullHeader[] = {0x47, 0x1f, 0xff, 0x10};
+    memset(bytes + filled, 0xff, UsbWriteSize - filled);
+    for (size_t packet = filled; packet < UsbWriteSize; packet += NullPacketSize) {
+        memcpy(bytes + packet, nullHeader, sizeof(nullHeader));
+    }
+    for (size_t packet = 0; packet < UsbWriteSize; packet += NullPacketSize) {
+        if (bytes[packet] != 0x47) {
+            return PlaybackError([NSString stringWithFormat:
+                @"Missing MPEG-TS sync byte at byte %" PRIdMAX,
+                (intmax_t)(blockStart + (off_t)packet)], nil);
+        }
+    }
+    return nil;
+}
+
+// Same clock / FIFO / tail protocol as PlayPackets, fed from a callback.
+static NSError *PlayPacketsStream(IOUSBHostDevice *device, IOUSBHostPipe *pipe,
+                                  TxSettings settings, uint32_t bitrate, uint32_t bufferBytes,
+                                  Dtu245AsiPacketSource source, void *user,
+                                  BOOL (^shouldStop)(void))
+{
+    uint16_t base = settings.base;
+    uint32_t packetMode = settings.idleControl & ~(TxPacketConfigMask | TxExternalClock |
+                                                   TxLockToInput | TxDisabled);
+    uint32_t hostSource = (settings.source & ~TxSourceMask) | TxHostSource;
+    // DTAPI's legacy 188-byte ASI output uses a 32-bit phase increment at 216 MHz.
+    uint32_t phase = (uint32_t)((((uint64_t)bitrate << 32) + AsiClockReference / 2) /
+                                AsiClockReference);
+    NSError *cause = nil;
+    if ((settings.fifoSize != settings.configuredFifoSize &&
+         !Dtu245WriteRegister(device, base + TxFifoSize, settings.configuredFifoSize, &cause)) ||
+        (settings.source != hostSource &&
+         !Dtu245WriteRegister(device, base + TxSource, hostSource, &cause)) ||
+        !Dtu245WriteRegister(device, base + TxControl, packetMode, &cause) ||
+        !Dtu245WriteRegister(device, base + TxClock, phase, &cause) ||
+        !Dtu245Control(device, 0x40, TxClearFifo, 0, 0, NULL, 0, &cause) ||
+        !Dtu245WriteRegister(device, base + TxControl, packetMode | TxHold, &cause)) {
+        return PlaybackError(@"Could not configure 188-byte ASI output", cause);
+    }
+    uint32_t holdReadback = 0;
+    if (!Dtu245ReadRegister(device, base + TxControl, &holdReadback, &cause) ||
+        (holdReadback & (TxStateMask | TxPacketConfigMask)) != TxHold) {
+        return PlaybackError(@"The output did not enter ASI 188 HOLD mode", cause);
+    }
+
+    BOOL sending = NO;
+    BOOL eof = NO;
+    off_t delivered = 0;
+    NSMutableData *transfer = [NSMutableData dataWithLength:UsbWriteSize];
+    for (off_t offset = 0; ; ) {
+        @autoreleasepool {
+            if (StopRequested(shouldStop)) {
+                return PlaybackError(@"Playback interrupted", nil);
+            }
+            NSError *failure = FillBlock(transfer, source, user, offset, &delivered, &eof,
+                                         shouldStop);
+            if (failure != nil) {
+                return failure;
+            }
+            if (sending) {
+                failure = WaitForFifo(device, base, bufferBytes - UsbWriteSize, NO, bitrate,
+                                      shouldStop);
+                if (failure != nil) {
+                    return failure;
+                }
+            }
+            NSUInteger sent = 0;
+            if (![pipe sendIORequestWithData:transfer bytesTransferred:&sent
+                           completionTimeout:2.0 error:&cause]) {
+                return PlaybackError(@"Could not write ASI data to USB endpoint 0x02", cause);
+            }
+            if (sent != UsbWriteSize) {
+                return PlaybackError([NSString stringWithFormat:
+                    @"USB wrote %lu of %u bytes", (unsigned long)sent, (unsigned)UsbWriteSize],
+                                     nil);
+            }
+            offset += UsbWriteSize;
+            if (!sending && (offset >= bufferBytes || eof)) {
+                if (StopRequested(shouldStop)) {
+                    return PlaybackError(@"Playback interrupted", nil);
+                }
+                uint32_t load = 0;
+                for (unsigned attempt = 0; attempt < 20 && load == 0; attempt++) {
+                    if (!Dtu245ReadRegister(device, base + TxFifoLoad, &load, &cause)) {
+                        return PlaybackError(@"Could not verify the transmit FIFO prefill", cause);
+                    }
+                    if (load == 0) {
+                        [NSThread sleepForTimeInterval:0.005];
+                    }
+                }
+                if (load == 0) {
+                    return PlaybackError(@"The transmit FIFO stayed empty after USB prefill", nil);
+                }
+                if (!Dtu245WriteRegister(device, base + TxControl, packetMode | TxSend, &cause)) {
+                    return PlaybackError(@"Could not start ASI output", cause);
+                }
+                sending = YES;
+            }
+            if (eof) {
+                break;
+            }
+        }
+    }
+
+    // Same exit protocol as file playback: drain to the exit-load threshold,
+    // then let the queued tail serialize. (The tail is shorter than a full
+    // null block when EOF lands mid-block.)
+    NSError *failure = WaitForFifo(device, base, TxExitLoad - 1, YES, bitrate, shouldStop);
+    if (failure != nil) {
+        return failure;
+    }
+    NSTimeInterval tail = Now() + (TxExitLoad + NullPacketSize + 32.0) * 8.0 / bitrate;
+    while (!StopRequested(shouldStop) && Now() < tail) {
+        [NSThread sleepForTimeInterval:MIN(0.02, MAX(0.0, tail - Now()))];
+    }
+    if (StopRequested(shouldStop)) {
+        return PlaybackError(@"Playback interrupted", nil);
+    }
+    printf("Played %" PRIdMAX " ASI transport packets from the source at %u bps\n",
+           (intmax_t)(delivered / NullPacketSize), bitrate);
+    return nil;
+}
+
+BOOL Dtu245PlayAsiStream(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revision,
+                         Dtu245AsiPacketSource source, void *user, uint32_t bitrate,
+                         BOOL (^shouldStop)(void), NSError **error)
+{
+    NSError *failure = nil;
+    if (source == NULL || pipe == nil || device == nil) {
+        failure = PlaybackError(@"Playback needs a transport source and a USB output pipe", nil);
+    } else if (bitrate == 0 || bitrate > MaximumAsiBitrate) {
+        failure = PlaybackError(@"ASI playback bitrate must be from 1 to 214000000 bits per second",
+                                nil);
+    } else if (StopRequested(shouldStop)) {
+        failure = PlaybackError(@"Playback interrupted", nil);
+    } else {
+        // Keep up to a quarter second queued, with room for at least two USB writes.
+        uint32_t bufferBytes = MIN(MaximumPrefill, MAX(2 * UsbWriteSize, bitrate / 32));
+        bufferBytes -= bufferBytes % UsbWriteSize;
+        TxSettings original = {0};
+        failure = ReadTxSettings(device, revision, bufferBytes, &original);
+        if (failure == nil && StopRequested(shouldStop)) {
+            failure = PlaybackError(@"Playback interrupted", nil);
+        }
+        if (failure == nil) {
+            failure = PlayPacketsStream(device, pipe, original, bitrate, bufferBytes, source,
+                                        user, shouldStop);
+            NSError *cleanup = RestoreTxSettings(device, original);
+            if (cleanup != nil) {
+                failure = failure == nil ? cleanup
+                                         : PlaybackError(failure.localizedDescription, cleanup);
+            }
+        }
+    }
+    if (failure != nil && error != NULL) {
+        *error = failure;
+    }
+    return failure == nil;
+}

@@ -5,19 +5,24 @@ WARNINGS := -Wall -Wextra -Werror
 FRAMEWORKS := -framework Foundation -framework IOKit -framework IOUSBHost
 BUILD := build
 SDK_FIRMWARE := ../LinuxSDK/Drivers/Dtu/Source/DtuFwStore.c
-OBJECTS := $(BUILD)/main.o $(BUILD)/usb.o $(BUILD)/pld.o $(BUILD)/firmware.o \
-           $(BUILD)/asi_receive.o $(BUILD)/asi_transmit.o $(BUILD)/asi_playback.o \
-           $(BUILD)/asi_session.o $(BUILD)/vpd.o
+LIB_OBJECTS := $(BUILD)/usb.o $(BUILD)/pld.o $(BUILD)/firmware.o \
+               $(BUILD)/asi_receive.o $(BUILD)/asi_transmit.o $(BUILD)/asi_playback.o \
+               $(BUILD)/asi_session.o $(BUILD)/vpd.o $(BUILD)/dtu245_device.o $(BUILD)/dtu245_api.o
+OBJECTS := $(BUILD)/main.o $(LIB_OBJECTS)
 
 .PHONY: all clean package
 .DELETE_ON_ERROR:
 
-all: $(BUILD)/dtu245
+all: $(BUILD)/dtu245 $(BUILD)/libdtu245.a
+
+$(BUILD)/libdtu245.a: $(LIB_OBJECTS)
+	ar rcs $@ $^
 
 package: $(BUILD)/DTU-245-macOS.pkg
 
-$(BUILD)/DTU-245-macOS.pkg: $(BUILD)/dtu245 package.sh README.md ../LinuxSDK/License pld.m extract_firmware.py
-	/bin/sh package.sh $(BUILD)/dtu245 $@
+$(BUILD)/DTU-245-macOS.pkg: $(BUILD)/dtu245 $(BUILD)/libdtu245.a package.sh README.md \
+                            dtu245_api.h ../LinuxSDK/License pld.m extract_firmware.py
+	/bin/sh package.sh $(BUILD)/dtu245 $(BUILD)/libdtu245.a $@
 
 $(BUILD):
 	mkdir -p $@
@@ -40,6 +45,7 @@ $(BUILD)/dtu245: $(OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 
 clean:
-	rm -f $(OBJECTS) $(OBJECTS:.o=.d) $(BUILD)/firmware.c $(BUILD)/dtu245 $(BUILD)/DTU-245-macOS.pkg
+	rm -f $(OBJECTS) $(OBJECTS:.o=.d) $(BUILD)/firmware.c $(BUILD)/dtu245 \
+        $(BUILD)/libdtu245.a $(BUILD)/DTU-245-macOS.pkg
 
 -include $(OBJECTS:.o=.d)

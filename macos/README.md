@@ -53,9 +53,48 @@ Connect a DVB-ASI signal to the input and specify how many seconds of 188-byte M
 
 Run the tool from Terminal if a restricted runner reports `IOServiceOpen failed` with `0xe00002e2`.
 
+## C API (libdtu245)
+
+`make` also builds `build/libdtu245.a` with a C API (`dtu245_api.h`) for
+embedding the driver in other programs; the installer places it in
+`/usr/local/lib/libdtu245.a` with the header in `/usr/local/include`.
+
+```c
+#include <dtu245_api.h>
+
+struct dtu245_device *dev = dtu245_open(0);  /* 0 = only unit; auto cold-init */
+if (dev == NULL) { fprintf(stderr, "%s\n", dtu245_open_error()); return 1; }
+
+dtu245_asi_status st; char serial[64];
+dtu245_status(dev, &st, serial, sizeof(serial));
+
+/* Live ingest: packets arrive on a library worker thread. */
+static int sink(const uint8_t *data, size_t len, void *user) {
+    return fwrite(data, 1, len, (FILE *)user) == len ? 0 : -1;  /* <0 stops */
+}
+FILE *out = fopen("capture.ts", "wb");
+dtu245_capture_start(dev, sink, out, 0);   /* seconds = 0: until stopped */
+/* ... later, from any thread: */
+dtu245_capture_stop(dev);                  /* joins the worker */
+
+/* Egress: pulls TS bytes from a callback, played at a fixed ASI clock. */
+dtu245_transmit(dev, file_read_cb, in, 27000000);  /* blocking; EOF = clean stop */
+
+dtu245_close(dev);
+```
+
+Link with `-ldtu245` plus `-framework Foundation -framework IOKit
+-framework IOUSBHost` (macOS). One session (capture or transmit) may be
+active per device. Capture is asynchronous (worker thread) so it can run
+indefinitely and be stopped; transmit is synchronous and ends when the
+source reports EOF. Keep callbacks fast; the stop request is honored
+between USB transfers. USB access fails with `IOServiceOpen 0xe00002e2`
+when called from restricted runners (see above) — run from a signed
+binary or a terminal context.
+
 ## Scope
 
-The port covers initialization, serial lookup, input status, 188-byte ASI playback and capture, and a USB transmit FIFO diagnostic. SD-SDI and an API compatible with the Linux DTAPI applications remain future work.
+The port covers initialization, serial lookup, input status, 188-byte ASI playback and capture, a USB transmit FIFO diagnostic, and a C API for live capture/transmit. SD-SDI and an API compatible with the Linux DTAPI applications remain future work.
 
 Cold initialization, serial lookup, the HOLD-mode transmit FIFO test, and 4 Mbps playback passed on Apple silicon with a revision-5 DTU-245 running FPGA firmware 9. The loopback run found no ASI input clock. End-to-end capture still needs a signal through the BNC connection.
 

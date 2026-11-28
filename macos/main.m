@@ -1,9 +1,7 @@
-#import "usb.h"
+#import "dtu245_device.h"
 #include "asi_receive.h"
 #include "asi_session.h"
 #include "asi_transmit.h"
-#include "firmware.h"
-#include "pld.h"
 #include "vpd.h"
 
 #include <ctype.h>
@@ -13,219 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    uint32_t location;
-    uint64_t session;
-    uint32_t linkSpeed;
-    uint16_t product;
-    uint16_t revision;
-    BOOL hasStrings;
-} DeviceInfo;
-
 typedef enum { Probe, Init, Status, Serial, Capture, Play, Loopback, TestTx } Command;
-
-static uint64_t RegistryNumber(io_service_t service, CFStringRef key)
-{
-    CFTypeRef property = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
-    uint64_t value = 0;
-    if (property != NULL) {
-        if (CFGetTypeID(property) == CFNumberGetTypeID()) {
-            CFNumberGetValue(property, kCFNumberSInt64Type, &value);
-        }
-        CFRelease(property);
-    }
-    return value;
-}
-
-static DeviceInfo ReadDeviceInfo(io_service_t service)
-{
-    return (DeviceInfo){
-        .location = (uint32_t)RegistryNumber(service, CFSTR("locationID")),
-        .session = RegistryNumber(service, CFSTR("sessionID")),
-        .linkSpeed = (uint32_t)RegistryNumber(service, CFSTR("UsbLinkSpeed")),
-        .product = (uint16_t)RegistryNumber(service, CFSTR("idProduct")),
-        .revision = (uint16_t)RegistryNumber(service, CFSTR("bcdDevice")),
-        .hasStrings = RegistryNumber(service, CFSTR("iManufacturer")) != 0 ||
-                      RegistryNumber(service, CFSTR("iProduct")) != 0,
-    };
-}
-
-static void PrintDevice(DeviceInfo info)
-{
-    printf("%04x:%04x at 0x%08x, bcdDevice 0x%04x, %u Mb/s, %s\n",
-           Dtu245VendorID, (unsigned)info.product, info.location, (unsigned)info.revision,
-           info.linkSpeed / 1000000, info.hasStrings ? "FX2 firmware present" : "cold boot");
-}
-
-static io_iterator_t DeviceIterator(void)
-{
-    CFMutableDictionaryRef match = [IOUSBHostDevice
-        createMatchingDictionaryWithVendorID:@(Dtu245VendorID)
-                                   productID:nil
-                                    bcdDevice:nil
-                                  deviceClass:nil
-                               deviceSubclass:nil
-                               deviceProtocol:nil
-                                        speed:nil
-                               productIDArray:@[@(Dtu245ProductID), @(Dtu245AlternateProductID)]];
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator);
-    return iterator;
-}
-
-static io_service_t FindDevice(uint32_t location, BOOL list, BOOL *ambiguous)
-{
-    io_iterator_t iterator = DeviceIterator();
-    io_service_t selected = IO_OBJECT_NULL;
-    *ambiguous = NO;
-    if (iterator == IO_OBJECT_NULL) {
-        return IO_OBJECT_NULL;
-    }
-
-    io_service_t service;
-    while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-        DeviceInfo info = ReadDeviceInfo(service);
-        if (location != 0 && info.location != location) {
-            IOObjectRelease(service);
-            continue;
-        }
-        if (list) {
-            PrintDevice(info);
-        }
-        if (selected == IO_OBJECT_NULL) {
-            selected = service;
-        } else {
-            *ambiguous = YES;
-            IOObjectRelease(service);
-        }
-    }
-    IOObjectRelease(iterator);
-    return selected;
-}
-
-static IOUSBHostDevice *OpenDevice(io_service_t service, NSError **error)
-{
-    return [[IOUSBHostDevice alloc] initWithIOService:service
-                                            options:IOUSBHostObjectInitOptionsNone
-                                              queue:nil
-                                              error:error
-                                    interestHandler:nil];
-}
-
-static BOOL LoadFx2(IOUSBHostDevice *device, uint16_t revision, NSError **error)
-{
-    const Dtu245Fx2Record *firmware = revision >= 6 ? Dtu245Fx2Rev6 : Dtu245Fx2Legacy;
-    size_t count = revision >= 6 ? Dtu245Fx2Rev6Count : Dtu245Fx2LegacyCount;
-
-    // CPUCS controls the FX2's 8051. Vendor request 0xa0 writes internal RAM.
-    uint8_t reset = 1;
-    if (!Dtu245Control(device, 0x40, 0xa0, 0xe600, 0, &reset, sizeof(reset), error)) {
-        return NO;
-    }
-    for (size_t i = 0; i < count && firmware[i].type == 0; ++i) {
-        Dtu245Fx2Record record = firmware[i];
-        if (!Dtu245Control(device, 0x40, 0xa0, record.address, 0, record.data,
-                           record.length, error)) {
-            return NO;
-        }
-    }
-    reset = 0;
-    return Dtu245Control(device, 0x40, 0xa0, 0xe600, 0, &reset, sizeof(reset), error);
-}
-
-static io_service_t WaitForRuntime(DeviceInfo cold)
-{
-    for (unsigned attempt = 0; attempt < 120; ++attempt) {
-        BOOL ambiguous;
-        io_service_t service = FindDevice(cold.location, NO, &ambiguous);
-        if (service != IO_OBJECT_NULL) {
-            DeviceInfo info = ReadDeviceInfo(service);
-            if (!ambiguous && info.hasStrings && info.session != cold.session) {
-                return service;
-            }
-            IOObjectRelease(service);
-        }
-        [NSThread sleepForTimeInterval:0.1];
-    }
-    return IO_OBJECT_NULL;
-}
-
-static IOUSBHostInterface *OpenInterface(IOUSBHostDevice *device, uint8_t number, NSError **error)
-{
-    // The service can register asynchronously after selecting the configuration.
-    for (unsigned attempt = 0; attempt < 20; ++attempt) {
-        io_iterator_t children = IO_OBJECT_NULL;
-        if (IORegistryEntryGetChildIterator(device.ioService, kIOServicePlane, &children)
-            == KERN_SUCCESS) {
-            io_service_t child;
-            while ((child = IOIteratorNext(children)) != IO_OBJECT_NULL) {
-                if (IOObjectConformsTo(child, "IOUSBHostInterface") &&
-                    RegistryNumber(child, CFSTR("bInterfaceNumber")) == number) {
-                    IOUSBHostInterface *interface = [[IOUSBHostInterface alloc]
-                        initWithIOService:child options:IOUSBHostObjectInitOptionsNone
-                        queue:nil error:error interestHandler:nil];
-                    IOObjectRelease(child);
-                    IOObjectRelease(children);
-                    return interface;
-                }
-                IOObjectRelease(child);
-            }
-            IOObjectRelease(children);
-        }
-        [NSThread sleepForTimeInterval:0.1];
-    }
-    if (error != NULL) {
-        *error = [NSError errorWithDomain:@"DTU-245 USB" code:1
-                                 userInfo:@{NSLocalizedDescriptionKey:
-                                     @"USB streaming interface did not appear"}];
-    }
-    return nil;
-}
-
-static IOUSBHostInterface *OpenStreamingInterface(IOUSBHostDevice *device, NSError **error)
-{
-    const IOUSBConfigurationDescriptor *config =
-        [device configurationDescriptorWithIndex:0 error:error];
-    if (config == NULL) {
-        return nil;
-    }
-    const IOUSBInterfaceDescriptor *interface = NULL;
-    while ((interface = IOUSBGetNextInterfaceDescriptor(config,
-                                   (const IOUSBDescriptorHeader *)interface)) != NULL) {
-        BOOL bulkOut = NO;
-        BOOL bulkIn = NO;
-        const IOUSBEndpointDescriptor *endpoint = NULL;
-        while ((endpoint = IOUSBGetNextEndpointDescriptor(config, interface,
-                                  (const IOUSBDescriptorHeader *)endpoint)) != NULL) {
-            if ((endpoint->bmAttributes & 3) == 2) {
-                bulkOut |= endpoint->bEndpointAddress == Dtu245FirmwareEndpoint;
-                bulkIn |= endpoint->bEndpointAddress == Dtu245ReceiveEndpoint;
-            }
-        }
-        if (bulkOut && bulkIn) {
-            if (device.configurationDescriptor == NULL &&
-                ![device configureWithValue:config->bConfigurationValue
-                            matchInterfaces:YES error:error]) {
-                return nil;
-            }
-            IOUSBHostInterface *opened = OpenInterface(device, interface->bInterfaceNumber, error);
-            const IOUSBInterfaceDescriptor *active = opened.interfaceDescriptor;
-            if (opened != nil && (active == NULL ||
-                                  active->bAlternateSetting != interface->bAlternateSetting) &&
-                ![opened selectAlternateSetting:interface->bAlternateSetting error:error]) {
-                [opened destroy];
-                return nil;
-            }
-            return opened;
-        }
-    }
-    if (error != NULL) {
-        *error = [NSError errorWithDomain:@"DTU-245 USB" code:1
-                                 userInfo:@{NSLocalizedDescriptionKey:
-                                     @"USB configuration lacks bulk endpoints 0x02 and 0x86"}];
-    }
-    return nil;
-}
 
 static int PrintError(const char *stage, NSError *error)
 {
@@ -244,11 +30,11 @@ static int RunCommand(io_service_t service, Command command, const char *input, 
                       uint32_t bitrate, unsigned seconds)
 {
     NSError *error = nil;
-    DeviceInfo info = ReadDeviceInfo(service);
+    Dtu245DeviceInfo info = Dtu245ReadDeviceInfo(service);
     if (command != Serial) {
-        PrintDevice(info);
+        Dtu245PrintDeviceInfo(info);
     }
-    IOUSBHostDevice *device = OpenDevice(service, &error);
+    IOUSBHostDevice *device = Dtu245OpenDevice(service, &error);
     IOObjectRelease(service);
     if (device == nil) {
         return PrintError("Opening DTU-245", error);
@@ -295,56 +81,12 @@ static int RunCommand(io_service_t service, Command command, const char *input, 
         return EXIT_SUCCESS;
     }
 
-    if (!info.hasStrings) {
-        if (info.product != Dtu245ProductID) {
-            fprintf(stderr, "Unexpected product ID in cold boot: 0x%04x\n", (unsigned)info.product);
-            return EXIT_FAILURE;
-        }
-        printf("Loading FX2 firmware into RAM for hardware revision %u...\n", (unsigned)revision);
-        if (!LoadFx2(device, revision, &error)) {
-            return PrintError("Loading FX2 firmware; reconnect USB before retrying", error);
-        }
-        [device destroy];
-        service = WaitForRuntime(info);
-        if (service == IO_OBJECT_NULL) {
-            fprintf(stderr, "Timed out waiting for FX2 re-enumeration at 0x%08x\n", info.location);
-            return EXIT_FAILURE;
-        }
-        DeviceInfo runtime = ReadDeviceInfo(service);
-        PrintDevice(runtime);
-        device = OpenDevice(service, &error);
-        IOObjectRelease(service);
-        if (device == nil) {
-            return PrintError("Opening re-enumerated DTU-245", error);
-        }
+    IOUSBHostInterface *interface = nil;
+    IOUSBHostPipe *firmwarePipe = nil, *receivePipe = nil;
+    if (!Dtu245EnsureReady(service, &info, &device, &interface, &firmwarePipe, &receivePipe,
+                           &error)) {
+        return PrintError("Preparing the DTU-245", error);
     }
-
-    IOUSBHostInterface *interface = OpenStreamingInterface(device, &error);
-    if (interface == nil) {
-        return PrintError("Opening the DTU-245 USB streaming interface", error);
-    }
-    IOUSBHostPipe *firmwarePipe = [interface copyPipeWithAddress:Dtu245FirmwareEndpoint error:&error];
-    if (firmwarePipe == nil) {
-        return PrintError("Opening bulk OUT 0x02", error);
-    }
-    IOUSBHostPipe *receivePipe = [interface copyPipeWithAddress:Dtu245ReceiveEndpoint error:&error];
-    if (receivePipe == nil) {
-        return PrintError("Opening bulk IN 0x86", error);
-    }
-
-    if (!Dtu245ReadRegister(device, 0, &control, NULL) || ((control >> 16) & 0xff) != 245) {
-        printf("Loading FPGA firmware for hardware revision %u...\n", (unsigned)revision);
-        if (!Dtu245LoadPld(device, firmwarePipe, revision, &error)) {
-            return PrintError("Loading FPGA firmware", error);
-        }
-        if (!Dtu245ReadRegister(device, 0, &control, &error)) {
-            return PrintError("Reading FPGA general control", error);
-        }
-    }
-    printf("FPGA reports DTU-%u, firmware version %u (GENCTRL 0x%08x)\n",
-           (control >> 16) & 0xff, (control >> 8) & 0xff, control);
-    printf("Bulk endpoints available: OUT 0x%02x, IN 0x%02x\n",
-           Dtu245FirmwareEndpoint, Dtu245ReceiveEndpoint);
     int result = EXIT_SUCCESS;
     if (command == TestTx) {
         if (!Dtu245TestAsiTransmitFifo(device, firmwarePipe, revision, &error)) {
@@ -460,7 +202,13 @@ int main(int argc, char **argv)
         }
 
         BOOL ambiguous;
-        io_service_t service = FindDevice(location, command == Probe, &ambiguous);
+        io_service_t service =
+            Dtu245FindDevice(location,
+                             (command == Probe) ? ^(Dtu245DeviceInfo info) {
+                                 Dtu245PrintDeviceInfo(info);
+                             }
+                                               : NULL,
+                             &ambiguous);
         if (service == IO_OBJECT_NULL) {
             fprintf(stderr, "No DekTec DTU-245 found.\n");
             return EXIT_FAILURE;

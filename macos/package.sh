@@ -5,8 +5,10 @@ export COPYFILE_DISABLE=1
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dtu245-package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-install -d "$stage/bin" "$stage/share/doc/dtu245"
+install -d "$stage/bin" "$stage/lib" "$stage/include" "$stage/share/doc/dtu245"
 install -m 755 "$1" "$stage/bin/dtu245"
+install -m 644 "$2" "$stage/lib/libdtu245.a"
+install -m 644 dtu245_api.h "$stage/include/dtu245_api.h"
 install -m 644 README.md "$stage/share/doc/dtu245/README.md"
 umask 022
 cat ../LinuxSDK/License > "$stage/share/doc/dtu245/DekTec-SDK-LICENSE.txt"

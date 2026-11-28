@@ -60,27 +60,52 @@ static NSError *CleanupError(NSError *failure, NSError *cleanup)
     return failure == nil ? cleanup : ReceiveError(failure.localizedDescription, cleanup);
 }
 
-BOOL Dtu245PrintAsiReceiveStatus(IOUSBHostDevice *device, uint16_t revision, NSError **error)
+BOOL Dtu245ReadAsiReceiveStatus(IOUSBHostDevice *device, uint16_t revision,
+                                Dtu245AsiInputState *state, NSError **error)
 {
     uint16_t base = ReceiveBase(revision);
-    uint32_t control, status, fifo;
+    uint32_t control = 0, status = 0;
     if (!Dtu245ReadRegister(device, base + RxControl, &control, error) ||
         !Dtu245ReadRegister(device, base + RxStatus, &status, error) ||
-        !Dtu245ReadRegister(device, base + RxFifoLoad, &fifo, error)) {
+        !Dtu245ReadRegister(device, base + RxFifoLoad, &state->fifo, error)) {
         return NO;
     }
-
-    printf("Input mode %s, receiver %s, FIFO %" PRIu32 " bytes\n",
-           control & RxSdi ? "SDI" : "ASI", control & RxEnabled ? "active" : "idle", fifo);
+    state->input_mode_sdi = (control & RxSdi) != 0 ? 1 : 0;
+    state->receiver_active = (control & RxEnabled) != 0 ? 1 : 0;
     if ((control & RxSdi) == 0) {
-        const char *packetSize = "undetected";
+        state->clock_detected = (status & RxClockDetected) != 0 ? 1 : 0;
+        state->asi_locked = (status & RxAsiLocked) != 0 ? 1 : 0;
         switch (status & RxPacketSizeMask) {
-        case 2: packetSize = "188 bytes"; break;
-        case 3: packetSize = "204 bytes"; break;
+        case 2: state->packet_size = 188; break;
+        case 3: state->packet_size = 204; break;
+        default: state->packet_size = 0; break;
+        }
+    } else {
+        state->clock_detected = -1;
+        state->asi_locked = -1;
+        state->packet_size = 0;
+    }
+    return YES;
+}
+
+BOOL Dtu245PrintAsiReceiveStatus(IOUSBHostDevice *device, uint16_t revision, NSError **error)
+{
+    Dtu245AsiInputState state;
+    if (!Dtu245ReadAsiReceiveStatus(device, revision, &state, error)) {
+        return NO;
+    }
+    printf("Input mode %s, receiver %s, FIFO %" PRIu32 " bytes\n",
+           state.input_mode_sdi ? "SDI" : "ASI",
+           state.receiver_active ? "active" : "idle", state.fifo);
+    if (state.input_mode_sdi == 0) {
+        const char *packetSize = "undetected";
+        switch (state.packet_size) {
+        case 188: packetSize = "188 bytes"; break;
+        case 204: packetSize = "204 bytes"; break;
         }
         printf("ASI input clock %s, ASI lock %s, incoming packet size %s\n",
-               status & RxClockDetected ? "detected" : "undetected",
-               status & RxAsiLocked ? "locked" : "unlocked", packetSize);
+               state.clock_detected ? "detected" : "undetected",
+               state.asi_locked ? "locked" : "unlocked", packetSize);
     }
     return YES;
 }
@@ -130,11 +155,29 @@ static NSError *WaitForInput(IOUSBHostDevice *device, uint16_t base, BOOL armed,
                         nil);
 }
 
-static NSError *WritePackets(int file, const uint8_t *bytes, size_t length, off_t *total,
-                              BOOL (^shouldStop)(void))
+// A capture destination: either a file (opened lazily on the first packet)
+// or a caller-supplied sink callback.
+typedef struct {
+    int fd;
+    const char *path;
+    Dtu245AsiPacketSink callback;
+    void *user;
+    BOOL stopped;
+} Dtu245Sink;
+
+static NSError *SinkWrite(Dtu245Sink *sink, const uint8_t *bytes, size_t length,
+                          BOOL (^shouldStop)(void))
 {
+    if (sink->callback != NULL) {
+        int rc = sink->callback(bytes, length, sink->user);
+        if (rc < 0) {
+            sink->stopped = YES;
+        }
+        return nil;
+    }
+
     while (length > 0) {
-        ssize_t count = write(file, bytes, length);
+        ssize_t count = write(sink->fd, bytes, length);
         if (count < 0 && errno == EINTR && !StopRequested(shouldStop)) {
             continue;
         }
@@ -143,22 +186,20 @@ static NSError *WritePackets(int file, const uint8_t *bytes, size_t length, off_
         }
         bytes += count;
         length -= (size_t)count;
-        *total += count;
     }
     return nil;
 }
 
 static NSError *CapturePackets(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t base,
-                               const char *path, unsigned seconds, off_t *total,
+                               Dtu245Sink *sink, unsigned seconds, off_t *total,
                                BOOL (^shouldStop)(void))
 {
     NSMutableData *transfer = [NSMutableData dataWithLength:UsbMaxRead];
     uint8_t packets[UsbMaxRead + TransportPacketSize - 1];
     size_t pending = 0;
-    int file = -1;
     NSError *failure = nil;
-    NSTimeInterval deadline = Uptime() + seconds;
-    while (!StopRequested(shouldStop) && Uptime() < deadline) {
+    NSTimeInterval deadline = seconds ? Uptime() + seconds : 0;
+    while (!StopRequested(shouldStop) && (seconds == 0 || Uptime() < deadline)) {
         @autoreleasepool {
             NSError *cause = nil;
             uint32_t fifo;
@@ -166,7 +207,7 @@ static NSError *CapturePackets(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uin
                 failure = ReceiveError(@"Could not read the ASI input FIFO load", cause);
                 break;
             }
-            NSTimeInterval remaining = deadline - Uptime();
+            NSTimeInterval remaining = seconds ? deadline - Uptime() : 1e9;
             if (remaining <= 0 || StopRequested(shouldStop)) {
                 break;
             }
@@ -194,17 +235,21 @@ static NSError *CapturePackets(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uin
             size_t available = pending + received;
             size_t complete = available - available % TransportPacketSize;
             if (complete != 0) {
-                if (file < 0) {
-                    file = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-                    if (file < 0) {
+                if (sink->callback == NULL && sink->fd < 0) {
+                    sink->fd = open(sink->path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+                    if (sink->fd < 0) {
                         failure = FileError(@"Could not create the capture file", errno);
                         break;
                     }
                 }
-                failure = WritePackets(file, packets, complete, total, shouldStop);
+                failure = SinkWrite(sink, packets, complete, shouldStop);
+                if (sink->stopped) {
+                    break;
+                }
                 if (failure != nil) {
                     break;
                 }
+                *total += (off_t)complete;
             }
             pending = available - complete;
             memmove(packets, packets + complete, pending);
@@ -214,12 +259,16 @@ static NSError *CapturePackets(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uin
     if (StopRequested(shouldStop) && failure == nil) {
         failure = ReceiveError(@"Capture interrupted", nil);
     }
-    if (file >= 0) {
+    if (sink->stopped && failure == nil) {
+        failure = ReceiveError(@"Capture interrupted", nil);
+    }
+    if (sink->fd >= 0) {
         off_t completeBytes = *total - *total % TransportPacketSize;
-        if (completeBytes != *total && ftruncate(file, completeBytes) != 0) {
-            failure = CleanupError(failure, FileError(@"Could not discard the partial packet", errno));
+        if (completeBytes != *total && ftruncate(sink->fd, completeBytes) != 0) {
+            failure = CleanupError(failure, FileError(@"Could not discard the partial packet",
+                                                      errno));
         }
-        if (close(file) != 0) {
+        if (close(sink->fd) != 0) {
             failure = CleanupError(failure, FileError(@"Could not close the capture file", errno));
         }
     }
@@ -230,42 +279,23 @@ static NSError *CapturePackets(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uin
     return failure;
 }
 
-BOOL Dtu245CaptureAsi(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revision,
-                     const char *path, unsigned seconds, BOOL (^shouldStop)(void),
-                     void (^startPlayback)(void), NSError **error)
+// Shared arm/capture/restore sequence for the file and stream entry points.
+static NSError *RunCapture(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revision,
+                           Dtu245Sink *sink, unsigned seconds, BOOL (^shouldStop)(void),
+                           void (^startPlayback)(void))
 {
     NSError *failure = nil;
-    struct stat existing;
-    if (path == NULL || *path == '\0' || seconds == 0 || pipe == nil) {
-        failure = ReceiveError(@"Capture requires an output path, positive duration and USB input pipe",
-                               nil);
-    } else if (lstat(path, &existing) == 0) {
-        failure = FileError(@"The capture file already exists", EEXIST);
-    } else if (errno != ENOENT) {
-        failure = FileError(@"Could not check the capture path", errno);
-    }
-    if (failure != nil) {
-        if (error != NULL) {
-            *error = failure;
-        }
-        return NO;
-    }
-
+    NSError *cause = nil;
     uint16_t base = ReceiveBase(revision);
     uint32_t previous;
-    if (!Dtu245ReadRegister(device, base + RxControl, &previous, error)) {
-        return NO;
+    if (!Dtu245ReadRegister(device, base + RxControl, &previous, &cause)) {
+        return ReceiveError(@"Could not read the ASI receiver control register", cause);
     }
 
     uint32_t idle = previous & ~(RxEnabled | RxSdi | RxTimestamp | RxModeAndPolarity);
-    NSError *cause = nil;
     off_t total = 0;
     if (StopRequested(shouldStop)) {
-        failure = ReceiveError(@"Capture interrupted", nil);
-        if (error != NULL) {
-            *error = failure;
-        }
-        return NO;
+        return ReceiveError(@"Capture interrupted", nil);
     }
     if (!Dtu245WriteRegister(device, base + RxControl, idle, &cause) ||
         !Dtu245Control(device, 0x40, RxClearFifo, 0, 0, NULL, 0, &cause)) {
@@ -286,23 +316,59 @@ BOOL Dtu245CaptureAsi(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t rev
         }
     }
     if (failure == nil) {
-        failure = CapturePackets(device, pipe, base, path, seconds, &total, shouldStop);
+        failure = CapturePackets(device, pipe, base, sink, seconds, &total, shouldStop);
     }
 
-    cause = nil;
-    if (!Dtu245WriteRegister(device, base + RxControl, previous, &cause)) {
-        failure = CleanupError(failure, ReceiveError(@"Could not restore ASI receiver settings", cause));
+    NSError *restoreError = nil;
+    if (!Dtu245WriteRegister(device, base + RxControl, previous, &restoreError)) {
+        failure = CleanupError(failure, ReceiveError(@"Could not restore ASI receiver settings",
+                                                     restoreError));
     }
-    if (StopRequested(shouldStop) && failure == nil) {
-        failure = ReceiveError(@"Capture interrupted", nil);
+    if (sink->callback == NULL && failure == nil && total > 0) {
+        printf("Captured %" PRIdMAX " bytes of 188-byte ASI transport packets\n", (intmax_t)total);
     }
-    if (failure != nil) {
-        if (error != NULL) {
-            *error = failure;
-        }
-        return NO;
-    }
+    return failure;
+}
 
-    printf("Captured %" PRIdMAX " bytes of 188-byte ASI transport packets\n", (intmax_t)total);
-    return YES;
+BOOL Dtu245CaptureAsi(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revision,
+                     const char *path, unsigned seconds, BOOL (^shouldStop)(void),
+                     void (^startPlayback)(void), NSError **error)
+{
+    NSError *failure = nil;
+    struct stat existing;
+    if (path == NULL || *path == '\0' || seconds == 0 || pipe == nil) {
+        failure = ReceiveError(@"Capture requires an output path, positive duration and USB input pipe",
+                               nil);
+    } else if (lstat(path, &existing) == 0) {
+        failure = FileError(@"The capture file already exists", EEXIST);
+    } else if (errno != ENOENT) {
+        failure = FileError(@"Could not check the capture path", errno);
+    }
+    if (failure == nil) {
+        Dtu245Sink sink = {.fd = -1, .path = path};
+        failure = RunCapture(device, pipe, revision, &sink, seconds, shouldStop, startPlayback);
+    }
+    if (failure != nil && error != NULL) {
+        *error = failure;
+    }
+    return failure == nil;
+}
+
+BOOL Dtu245CaptureAsiStream(IOUSBHostDevice *device, IOUSBHostPipe *pipe, uint16_t revision,
+                            Dtu245AsiPacketSink sink, void *user, unsigned seconds,
+                            BOOL (^shouldStop)(void), void (^startPlayback)(void),
+                            NSError **error)
+{
+    NSError *failure = nil;
+    if (sink == NULL || pipe == nil || device == nil) {
+        failure = ReceiveError(@"Stream capture requires a sink, a USB input pipe and an opened device",
+                               nil);
+    } else {
+        Dtu245Sink local = {.fd = -1, .callback = sink, .user = user};
+        failure = RunCapture(device, pipe, revision, &local, seconds, shouldStop, startPlayback);
+    }
+    if (failure != nil && error != NULL) {
+        *error = failure;
+    }
+    return failure == nil;
 }
